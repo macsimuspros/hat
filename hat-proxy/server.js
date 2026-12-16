@@ -1,9 +1,34 @@
 import express from "express";
 import cors from "cors";
+import admin from "firebase-admin";
 
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+let firebaseAdminReady = false;
+
+function initFirebaseAdmin() {
+  if (firebaseAdminReady && admin.apps.length) return true;
+  const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (!rawJson) return false;
+  try {
+    const serviceAccount = JSON.parse(rawJson);
+    if (!admin.apps.length) {
+      admin.initializeApp({
+        credential: admin.credential.cert(serviceAccount),
+        databaseURL: "https://hat01-a2e73-default-rtdb.firebaseio.com"
+      });
+    }
+    firebaseAdminReady = true;
+    return true;
+  } catch (err) {
+    console.error("Errore inizializzazione Firebase Admin:", err);
+    return false;
+  }
+}
+
+initFirebaseAdmin();
 
 const HAT_SYSTEM_INSTRUCTION =
   "Sei HAT, un'entità conversazionale privata dentro un'applicazione scura. " +
@@ -26,7 +51,66 @@ function checkLocalRateLimit(ip) {
 }
 
 app.get("/", (req, res) => {
-  res.json({ ok: true, service: "hat-proxy" });
+  res.json({
+    ok: true,
+    service: "hat-proxy",
+    pushReady: initFirebaseAdmin()
+  });
+});
+
+app.post("/api/notify", async (req, res) => {
+  try {
+    if (!initFirebaseAdmin()) {
+      return res.status(500).json({
+        ok: false,
+        error: "FIREBASE_SERVICE_ACCOUNT_JSON non configurata o non valida sul server"
+      });
+    }
+
+    const { title, body, postId, senderToken } = req.body || {};
+    if (!body || !String(body).trim()) {
+      return res.status(400).json({ ok: false, error: "Campo body mancante" });
+    }
+
+    const snap = await admin.database().ref("cappello_push_tokens_v1").once("value");
+    const rawTokens = snap.val() || {};
+
+    const tokens = Object.values(rawTokens)
+      .map((item) => (item && item.token ? String(item.token).trim() : ""))
+      .filter((tok) => tok && tok !== String(senderToken || "").trim());
+
+    const uniqueTokens = [...new Set(tokens)];
+    if (!uniqueTokens.length) {
+      return res.json({ ok: true, sent: 0, reason: "Nessun altro token registrato" });
+    }
+
+    const response = await admin.messaging().sendEachForMulticast({
+      tokens: uniqueTokens,
+      notification: {
+        title: title ? String(title).slice(0, 80) : "HAT · Nuova nota",
+        body: String(body).slice(0, 140)
+      },
+      data: {
+        postId: String(postId || "")
+      },
+      android: {
+        priority: "high",
+        notification: {
+          channelId: "hat_notes_channel",
+          sound: "default"
+        }
+      }
+    });
+
+    return res.json({
+      ok: true,
+      successCount: response.successCount,
+      failureCount: response.failureCount
+    });
+  } catch (err) {
+    console.error("Errore /api/notify:", err);
+    return res.status(500).json({ ok: false, error: err.message || "Errore invio notifica" });
+  }
 });
 
 app.post("/api/hat", async (req, res) => {
